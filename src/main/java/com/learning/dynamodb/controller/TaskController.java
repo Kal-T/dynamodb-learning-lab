@@ -3,6 +3,7 @@ package com.learning.dynamodb.controller;
 import com.learning.dynamodb.dto.TaskCreateRequest;
 import com.learning.dynamodb.dto.TaskResponse;
 import com.learning.dynamodb.dto.TaskUpdateRequest;
+import com.learning.dynamodb.dto.PaginatedResponse;
 import com.learning.dynamodb.service.TaskService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -37,10 +38,12 @@ public class TaskController {
     }
 
     @GetMapping("/users/{userId}/tasks")
-    public ResponseEntity<List<TaskResponse>> listTasks(
+    public ResponseEntity<PaginatedResponse<TaskResponse>> listTasks(
             @PathVariable String userId,
-            @RequestParam(required = false) String status) {
-        List<TaskResponse> response = taskService.listTasks(userId, status);
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String nextToken) {
+        PaginatedResponse<TaskResponse> response = taskService.listTasks(userId, status, limit, nextToken);
         return ResponseEntity.ok(response);
     }
 
@@ -70,8 +73,35 @@ public class TaskController {
     }
 
     @GetMapping("/tasks/by-status/{status}")
-    public ResponseEntity<List<TaskResponse>> getTasksByStatus(@PathVariable String status) {
-        List<TaskResponse> response = taskService.getTasksByStatus(status);
+    public ResponseEntity<PaginatedResponse<TaskResponse>> getTasksByStatus(
+            @PathVariable String status,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String nextToken) {
+        PaginatedResponse<TaskResponse> response = taskService.getTasksByStatus(status, limit, nextToken);
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/users/{userId}/tasks/batch")
+    public ResponseEntity<List<TaskResponse>> batchCreateTasks(
+            @PathVariable String userId,
+            @RequestBody List<@Valid TaskCreateRequest> requests) {
+        List<TaskResponse> response = taskService.batchCreateTasks(userId, requests);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @PostMapping("/users/{userId}/tasks/batch-get")
+    public ResponseEntity<List<TaskResponse>> batchGetTasks(
+            @PathVariable String userId,
+            @RequestBody List<String> taskIds) {
+        List<TaskResponse> response = taskService.batchGetTasks(userId, taskIds);
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/users/{userId}/tasks/{taskId}/complete-and-archive")
+    public ResponseEntity<TaskResponse> completeAndArchiveTask(
+            @PathVariable String userId,
+            @PathVariable String taskId) {
+        TaskResponse response = taskService.completeAndArchiveTask(userId, taskId);
         return ResponseEntity.ok(response);
     }
 }

@@ -18,8 +18,8 @@ public class GlobalExceptionHandler {
         return createErrorResponse(HttpStatus.NOT_FOUND, ex.getMessage());
     }
 
-    @ExceptionHandler(UserAlreadyExistsException.class)
-    public ResponseEntity<Map<String, Object>> handleUserAlreadyExists(UserAlreadyExistsException ex) {
+    @ExceptionHandler({UserAlreadyExistsException.class, TaskVersionMismatchException.class})
+    public ResponseEntity<Map<String, Object>> handleConflict(RuntimeException ex) {
         return createErrorResponse(HttpStatus.CONFLICT, ex.getMessage());
     }
 

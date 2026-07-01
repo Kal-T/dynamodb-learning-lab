@@ -4,6 +4,7 @@ import com.learning.dynamodb.dto.TaskCreateRequest;
 import com.learning.dynamodb.dto.TaskResponse;
 import com.learning.dynamodb.dto.TaskUpdateRequest;
 import com.learning.dynamodb.exception.TaskNotFoundException;
+import com.learning.dynamodb.exception.TaskVersionMismatchException;
 import com.learning.dynamodb.model.Task;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.enhanced.dynamodb.DynamoDbEnhancedClient;
@@ -21,26 +22,46 @@ import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedExce
 import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
+import software.amazon.awssdk.enhanced.dynamodb.model.TransactWriteItemsEnhancedRequest;
+import software.amazon.awssdk.enhanced.dynamodb.model.TransactUpdateItemEnhancedRequest;
+import software.amazon.awssdk.enhanced.dynamodb.model.TransactPutItemEnhancedRequest;
+import software.amazon.awssdk.enhanced.dynamodb.model.BatchWriteItemEnhancedRequest;
+import software.amazon.awssdk.enhanced.dynamodb.model.WriteBatch;
+import software.amazon.awssdk.enhanced.dynamodb.model.BatchWriteResult;
+import software.amazon.awssdk.enhanced.dynamodb.model.BatchGetItemEnhancedRequest;
+import software.amazon.awssdk.enhanced.dynamodb.model.ReadBatch;
+import software.amazon.awssdk.enhanced.dynamodb.model.BatchGetResultPageIterable;
 
+import com.learning.dynamodb.dto.PaginatedResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import software.amazon.awssdk.enhanced.dynamodb.model.Page;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.ArrayList;
 
 @Service
 public class TaskService {
 
     private static final String TABLE_NAME = "AppTable";
+    private final DynamoDbEnhancedClient enhancedClient;
     private final DynamoDbTable<Task> taskTable;
     private final DynamoDbClient dynamoDbClient;
     private final UserService userService;
+    private final ObjectMapper objectMapper;
 
-    public TaskService(DynamoDbEnhancedClient enhancedClient, DynamoDbClient dynamoDbClient, UserService userService) {
+    public TaskService(DynamoDbEnhancedClient enhancedClient, DynamoDbClient dynamoDbClient, UserService userService, ObjectMapper objectMapper) {
+        this.enhancedClient = enhancedClient;
         this.taskTable = enhancedClient.table(TABLE_NAME, TableSchema.fromBean(Task.class));
         this.dynamoDbClient = dynamoDbClient;
         this.userService = userService;
+        this.objectMapper = objectMapper;
     }
 
     public TaskResponse createTask(String userId, TaskCreateRequest request) {
@@ -60,6 +81,7 @@ public class TaskService {
                 .dueDate(request.getDueDate())
                 .gsi1pk(Task.generateGsi1PartitionKey(request.getStatus()))
                 .gsi1sk(Task.generateGsi1SortKey(createdAt))
+                .version(1L) // Initialize version to 1 for optimistic locking
                 .build();
 
         taskTable.putItem(task);
@@ -116,7 +138,7 @@ public class TaskService {
      *   </li>
      * </ol>
      */
-    public List<TaskResponse> listTasks(String userId, String status) {
+    public PaginatedResponse<TaskResponse> listTasks(String userId, String status, Integer limit, String nextToken) {
         userService.getUser(userId);
 
         QueryEnhancedRequest.Builder requestBuilder = QueryEnhancedRequest.builder()
@@ -126,6 +148,15 @@ public class TaskService {
                                 .sortValue("TASK#")
                                 .build()
                 ));
+
+        if (limit != null) {
+            requestBuilder.limit(limit);
+        }
+
+        Map<String, AttributeValue> startKey = decodeNextToken(nextToken);
+        if (startKey != null) {
+            requestBuilder.exclusiveStartKey(startKey);
+        }
 
         if (status != null) {
             // Apply a FilterExpression to filter results on the server-side
@@ -137,14 +168,21 @@ public class TaskService {
             requestBuilder.filterExpression(filterExpression);
         }
 
-        return taskTable.query(requestBuilder.build())
-                .items()
-                .stream()
+        var iterator = taskTable.query(requestBuilder.build()).pages().iterator();
+        if (!iterator.hasNext()) {
+            return new PaginatedResponse<>(List.of(), null);
+        }
+
+        Page<Task> page = iterator.next();
+        List<TaskResponse> taskResponses = page.items().stream()
                 .map(task -> {
                     String taskId = task.getSk().substring(5); // Remove "TASK#" prefix
                     return mapToResponse(task, taskId);
                 })
                 .collect(Collectors.toList());
+
+        String token = encodeNextToken(page.lastEvaluatedKey());
+        return new PaginatedResponse<>(taskResponses, token);
     }
 
     /**
@@ -164,7 +202,7 @@ public class TaskService {
      *   <li><b>GSI1SK</b> (Sort Key): {@code TASK#<createdAt>} (e.g., {@code TASK#2026-06-30T14:15:30Z})</li>
      * </ul>
      */
-    public List<TaskResponse> getTasksByStatus(String status) {
+    public PaginatedResponse<TaskResponse> getTasksByStatus(String status, Integer limit, String nextToken) {
         DynamoDbIndex<Task> gsi1 = taskTable.index("GSI1");
 
         QueryConditional queryConditional = QueryConditional.keyEqualTo(
@@ -173,20 +211,34 @@ public class TaskService {
                         .build()
         );
 
-        QueryEnhancedRequest queryRequest = QueryEnhancedRequest.builder()
+        QueryEnhancedRequest.Builder queryRequestBuilder = QueryEnhancedRequest.builder()
                 .queryConditional(queryConditional)
-                .scanIndexForward(false) // Sort descending by GSI1 Sort Key (TASK#<createdAt>)
-                .build();
+                .scanIndexForward(false); // Sort descending by GSI1 Sort Key (TASK#<createdAt>)
 
-        return gsi1.query(queryRequest)
-                .pages()
-                .stream()
-                .flatMap(page -> page.items().stream())
+        if (limit != null) {
+            queryRequestBuilder.limit(limit);
+        }
+
+        Map<String, AttributeValue> startKey = decodeNextToken(nextToken);
+        if (startKey != null) {
+            queryRequestBuilder.exclusiveStartKey(startKey);
+        }
+
+        var iterator = gsi1.query(queryRequestBuilder.build()).pages().iterator();
+        if (!iterator.hasNext()) {
+            return new PaginatedResponse<>(List.of(), null);
+        }
+
+        Page<Task> page = iterator.next();
+        List<TaskResponse> taskResponses = page.items().stream()
                 .map(task -> {
                     String taskId = task.getSk().substring(5); // Remove "TASK#" prefix
                     return mapToResponse(task, taskId);
                 })
                 .collect(Collectors.toList());
+
+        String token = encodeNextToken(page.lastEvaluatedKey());
+        return new PaginatedResponse<>(taskResponses, token);
     }
 
     /**
@@ -196,6 +248,10 @@ public class TaskService {
      */
     public TaskResponse updateTask(String userId, String taskId, TaskUpdateRequest request) {
         userService.getUser(userId);
+
+        if (request.getVersion() == null) {
+            throw new IllegalArgumentException("Version is required for optimistic locking");
+        }
 
         String taskPk = Task.generatePartitionKey(userId);
         String taskSk = Task.generateSortKey(taskId);
@@ -208,6 +264,11 @@ public class TaskService {
         StringBuilder updateExpression = new StringBuilder("SET");
         Map<String, String> expressionAttributeNames = new HashMap<>();
         Map<String, AttributeValue> expressionAttributeValues = new HashMap<>();
+
+        // Always increment version for optimistic locking
+        updateExpression.append(" #v = #v + :one,");
+        expressionAttributeNames.put("#v", "version");
+        expressionAttributeValues.put(":one", AttributeValue.builder().n("1").build());
 
         if (request.getTitle() != null) {
             updateExpression.append(" #t = :title,");
@@ -230,12 +291,16 @@ public class TaskService {
         }
 
         // If no fields are provided, return the existing task
-        if (expressionAttributeValues.isEmpty()) {
+        if (expressionAttributeValues.size() <= 1) { // only has version :one
             return getTask(userId, taskId);
         }
 
         // Remove trailing comma
         updateExpression.setLength(updateExpression.length() - 1);
+
+        // Optimistic locking condition: task exists and version matches
+        String condition = "attribute_exists(pk) AND #v = :expectedVersion";
+        expressionAttributeValues.put(":expectedVersion", AttributeValue.builder().n(String.valueOf(request.getVersion())).build());
 
         UpdateItemRequest updateItemRequest = UpdateItemRequest.builder()
                 .tableName(TABLE_NAME)
@@ -243,7 +308,7 @@ public class TaskService {
                 .updateExpression(updateExpression.toString())
                 .expressionAttributeNames(expressionAttributeNames)
                 .expressionAttributeValues(expressionAttributeValues)
-                .conditionExpression("attribute_exists(pk)") // Ensure the task exists
+                .conditionExpression(condition)
                 .returnValues(ReturnValue.ALL_NEW)
                 .build();
 
@@ -258,9 +323,16 @@ public class TaskService {
                     .status(attributes.get("status") != null ? attributes.get("status").s() : null)
                     .createdAt(attributes.get("createdAt") != null ? attributes.get("createdAt").s() : null)
                     .dueDate(attributes.get("dueDate") != null ? attributes.get("dueDate").s() : null)
+                    .version(attributes.get("version") != null ? Long.valueOf(attributes.get("version").n()) : null)
                     .build();
         } catch (ConditionalCheckFailedException e) {
-            throw new TaskNotFoundException("Task not found with ID: " + taskId + " for user: " + userId);
+            // Differentiate between TaskNotFound and VersionMismatch
+            try {
+                getTask(userId, taskId); // throws TaskNotFoundException if missing
+                throw new TaskVersionMismatchException("Task version mismatch. The task was updated by another process. Please reload and try again.");
+            } catch (TaskNotFoundException notFound) {
+                throw notFound;
+            }
         }
     }
 
@@ -286,6 +358,36 @@ public class TaskService {
         }
     }
 
+    private String encodeNextToken(Map<String, AttributeValue> lastEvaluatedKey) {
+        if (lastEvaluatedKey == null || lastEvaluatedKey.isEmpty()) {
+            return null;
+        }
+        try {
+            Map<String, String> simpleMap = lastEvaluatedKey.entrySet().stream()
+                    .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().s()));
+            String json = objectMapper.writeValueAsString(simpleMap);
+            return Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to encode pagination token", e);
+        }
+    }
+
+    private Map<String, AttributeValue> decodeNextToken(String nextToken) {
+        if (nextToken == null || nextToken.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            byte[] decodedBytes = Base64.getDecoder().decode(nextToken);
+            String json = new String(decodedBytes, StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, String> simpleMap = objectMapper.readValue(json, Map.class);
+            return simpleMap.entrySet().stream()
+                    .collect(Collectors.toMap(Map.Entry::getKey, e -> AttributeValue.builder().s(e.getValue()).build()));
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid pagination token", e);
+        }
+    }
+
     private TaskResponse mapToResponse(Task task, String taskId) {
         return TaskResponse.builder()
                 .id(taskId)
@@ -294,6 +396,227 @@ public class TaskService {
                 .status(task.getStatus())
                 .createdAt(task.getCreatedAt())
                 .dueDate(task.getDueDate())
+                .version(task.getVersion())
                 .build();
+    }
+
+    /**
+     * Why can DynamoDB batch operations partially fail (UnprocessedItems)?
+     *
+     * <p>In traditional relational databases, a batch operation runs inside a transaction:
+     * if any statement fails, the entire transaction is rolled back. In contrast, DynamoDB's
+     * {@code BatchWriteItem} and {@code BatchGetItem} are non-transactional: they execute each write or read
+     * request in the batch independently.</p>
+     *
+     * <p>A batch operation can partially succeed and return "unprocessed" items due to:</p>
+     * <ol>
+     *   <li><b>Provisioned Throughput Exceeded (Throttling):</b> If a partition has high traffic and there
+     *       are not enough Read/Write Capacity Units (RCUs/WCUs) allocated, DynamoDB will throttle some
+     *       of the requests in the batch and return them as {@code UnprocessedItems}.</li>
+     *   <li><b>Request Size Limits:</b> A batch write request is limited to 25 items or 16MB. If processing the
+     *       entire batch takes too long or exceeds storage partition internal limits, the remaining keys/items
+     *       are returned unprocessed.</li>
+     *   <li><b>Temporary Storage Node Latency:</b> If a storage node goes cold or is under heavy load, requests
+     *       sent to that node might time out, causing them to be returned unprocessed.</li>
+     * </ol>
+     *
+     * <p><b>Client Retry Strategy:</b></p>
+     * <p>By returning unprocessed items instead of throwing a hard error, DynamoDB delegates the retry
+     * responsibility to the application layer. The client should wait briefly (typically using exponential backoff)
+     * and retry only the unprocessed items. This allows target partitions time to recover from spikes.</p>
+     */
+    public List<TaskResponse> batchCreateTasks(String userId, List<TaskCreateRequest> requests) {
+        userService.getUser(userId);
+
+        if (requests.size() > 25) {
+            throw new IllegalArgumentException("Batch write size cannot exceed 25 items");
+        }
+
+        List<Task> tasks = requests.stream().map(req -> {
+            String taskId = UUID.randomUUID().toString();
+            String createdAt = Instant.now().toString();
+            return Task.builder()
+                    .pk(Task.generatePartitionKey(userId))
+                    .sk(Task.generateSortKey(taskId))
+                    .title(req.getTitle())
+                    .description(req.getDescription())
+                    .status(req.getStatus())
+                    .createdAt(createdAt)
+                    .dueDate(req.getDueDate())
+                    .gsi1pk(Task.generateGsi1PartitionKey(req.getStatus()))
+                    .gsi1sk(Task.generateGsi1SortKey(createdAt))
+                    .version(1L)
+                    .build();
+        }).collect(Collectors.toList());
+
+        List<Task> itemsToWrite = new ArrayList<>(tasks);
+        int maxRetries = 3;
+        int attempt = 0;
+        long delayMs = 100;
+
+        while (!itemsToWrite.isEmpty() && attempt < maxRetries) {
+            BatchWriteResult result = executeBatchWrite(itemsToWrite);
+            List<Task> unprocessed = result.unprocessedPutItemsForTable(taskTable);
+            itemsToWrite = unprocessed;
+
+            if (!itemsToWrite.isEmpty()) {
+                attempt++;
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Batch write retry interrupted", e);
+                }
+                delayMs *= 2; // Exponential backoff
+            }
+        }
+
+        if (!itemsToWrite.isEmpty()) {
+            throw new RuntimeException("Failed to write all tasks in batch after retries. Unprocessed count: " + itemsToWrite.size());
+        }
+
+        return tasks.stream()
+                .map(task -> mapToResponse(task, task.getSk().substring(5)))
+                .collect(Collectors.toList());
+    }
+
+    private BatchWriteResult executeBatchWrite(List<Task> tasks) {
+        BatchWriteItemEnhancedRequest.Builder requestBuilder = BatchWriteItemEnhancedRequest.builder();
+        WriteBatch.Builder<Task> writeBatchBuilder = WriteBatch.builder(Task.class)
+                .mappedTableResource(taskTable);
+
+        for (Task task : tasks) {
+            writeBatchBuilder.addPutItem(task);
+        }
+
+        requestBuilder.addWriteBatch(writeBatchBuilder.build());
+        return enhancedClient.batchWriteItem(requestBuilder.build());
+    }
+
+    public List<TaskResponse> batchGetTasks(String userId, List<String> taskIds) {
+        userService.getUser(userId);
+
+        if (taskIds.isEmpty()) {
+            return List.of();
+        }
+
+        if (taskIds.size() > 100) {
+            throw new IllegalArgumentException("Batch get size cannot exceed 100 items");
+        }
+
+        BatchGetItemEnhancedRequest.Builder requestBuilder = BatchGetItemEnhancedRequest.builder();
+        ReadBatch.Builder<Task> readBatchBuilder = ReadBatch.builder(Task.class)
+                .mappedTableResource(taskTable);
+
+        for (String taskId : taskIds) {
+            readBatchBuilder.addGetItem(Key.builder()
+                    .partitionValue(Task.generatePartitionKey(userId))
+                    .sortValue(Task.generateSortKey(taskId))
+                    .build());
+        }
+
+        requestBuilder.addReadBatch(readBatchBuilder.build());
+        BatchGetResultPageIterable results = enhancedClient.batchGetItem(requestBuilder.build());
+
+        List<Task> foundTasks = new ArrayList<>();
+        results.resultsForTable(taskTable).forEach(foundTasks::add);
+
+        return foundTasks.stream()
+                .map(task -> mapToResponse(task, task.getSk().substring(5)))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Completes and archives a task atomically using DynamoDB Transactions (TransactWriteItems).
+     *
+     * <p><b>Difference between TransactWriteItems and BatchWriteItem:</b></p>
+     *
+     * <ol>
+     *   <li><b>Atomicity (All-or-Nothing):</b>
+     *     <ul>
+     *       <li><b>TransactWriteItems (Used Here):</b> Executes multiple write operations (up to 100)
+     *           atomically. If any of the operations fail (e.g. version check mismatch, condition check fail,
+     *           throughput exceeded), the entire transaction is rolled back and no changes are committed.</li>
+     *       <li><b>BatchWriteItem:</b> Does NOT provide atomicity. It runs up to 25 writes independently.
+     *           Some can succeed while others fail, leaving the application to handle partial success states.</li>
+     *     </ul>
+     *   </li>
+     *   <li><b>Cost & Performance:</b>
+     *     <ul>
+     *       <li><b>TransactWriteItems:</b> Consumes DOUBLE the Write Capacity Units (WCUs) of a standard write
+     *           (2 WCUs per KB). It also exhibits slightly higher latency due to a coordinated two-phase commit protocol.</li>
+     *       <li><b>BatchWriteItem:</b> Consumes standard WCU rates (1 WCU per KB) and is optimized for maximum
+     *           throughput and speed.</li>
+     *     </ul>
+     *   </li>
+     *   <li><b>Isolation & Consistency:</b>
+     *     <ul>
+     *       <li><b>TransactWriteItems:</b> Provides full ACID transaction isolation. Readers will never see partial
+     *           writes (dirty reads) of the transaction.</li>
+     *       <li><b>BatchWriteItem:</b> Writes are eventually visible individually. There is no isolation boundary.</li>
+     *     </ul>
+     *   </li>
+     * </ol>
+     */
+    public TaskResponse completeAndArchiveTask(String userId, String taskId) {
+        userService.getUser(userId);
+
+        // Fetch task to get current properties and version for optimistic lock check
+        TaskResponse existingTask = getTask(userId, taskId);
+
+        String taskPk = Task.generatePartitionKey(userId);
+        String taskSk = Task.generateSortKey(taskId);
+
+        // 1. Prepare completed task item
+        Task updatedTask = Task.builder()
+                .pk(taskPk)
+                .sk(taskSk)
+                .title(existingTask.getTitle())
+                .description(existingTask.getDescription())
+                .status("COMPLETED")
+                .createdAt(existingTask.getCreatedAt())
+                .dueDate(existingTask.getDueDate())
+                .gsi1pk(Task.generateGsi1PartitionKey("COMPLETED"))
+                .gsi1sk(Task.generateGsi1SortKey(existingTask.getCreatedAt()))
+                .version(existingTask.getVersion() + 1) // Increment version
+                .build();
+
+        // 2. Prepare archive copy item
+        Task archiveTask = Task.builder()
+                .pk("ARCHIVE#" + userId)
+                .sk(taskSk)
+                .title(existingTask.getTitle())
+                .description(existingTask.getDescription())
+                .status("COMPLETED")
+                .createdAt(existingTask.getCreatedAt())
+                .dueDate(existingTask.getDueDate())
+                .gsi1pk(null) // Do not project archived item to task status GSI
+                .gsi1sk(null)
+                .version(1L)
+                .build();
+
+        // Ensure task version matches the version we read (Optimistic Lock)
+        Expression condition = Expression.builder()
+                .expression("version = :expectedVersion")
+                .expressionValues(Map.of(":expectedVersion", AttributeValue.builder().n(String.valueOf(existingTask.getVersion())).build()))
+                .build();
+
+        TransactWriteItemsEnhancedRequest transactRequest = TransactWriteItemsEnhancedRequest.builder()
+                .addUpdateItem(taskTable, TransactUpdateItemEnhancedRequest.builder(Task.class)
+                        .item(updatedTask)
+                        .conditionExpression(condition)
+                        .build())
+                .addPutItem(taskTable, TransactPutItemEnhancedRequest.builder(Task.class)
+                        .item(archiveTask)
+                        .build())
+                .build();
+
+        try {
+            enhancedClient.transactWriteItems(transactRequest);
+        } catch (TransactionCanceledException e) {
+            throw new TaskVersionMismatchException("Could not complete and archive task. The task version has changed or the task does not exist.");
+        }
+
+        return mapToResponse(updatedTask, taskId);
     }
 }

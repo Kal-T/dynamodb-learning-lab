@@ -5,6 +5,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import jakarta.validation.constraints.NotNull;
+
 @Data
 @Builder
 @NoArgsConstructor
@@ -13,4 +15,7 @@ public class TaskUpdateRequest {
     private String title;
     private String status;
     private String dueDate;
+
+    @NotNull(message = "Version is required for optimistic locking")
+    private Long version;
 }

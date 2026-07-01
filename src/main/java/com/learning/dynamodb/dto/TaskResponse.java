@@ -16,4 +16,5 @@ public class TaskResponse {
     private String status;
     private String createdAt;
     private String dueDate;
+    private Long version;
 }
