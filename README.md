@@ -135,3 +135,22 @@ curl -X PUT http://localhost:8080/users/<userId>/tasks/<taskId> \
 }
 ```
 *The update failed as expected because the database version (`2`) is ahead of the client's submitted version (`1`).*
+
+---
+
+## 4. Enabling Time-To-Live (TTL)
+
+### CLI Command to Enable TTL
+Run this command to tell DynamoDB to watch the `ttl` attribute for item expiration:
+```bash
+aws dynamodb update-time-to-live \
+    --table-name AppTable \
+    --time-to-live-specification Enabled=true,AttributeName=ttl \
+    --endpoint-url http://localhost:8000
+```
+
+### DynamoDB Local Limitation
+> [!IMPORTANT]
+> **DynamoDB Local does NOT automatically delete expired TTL items.** 
+> While the real DynamoDB service runs a background scanner that typically deletes expired items within 48 hours of expiration, this background deletion process is **not simulated in DynamoDB Local**. 
+> Therefore, expired items will remain in your local database unless you delete them manually. This is a known limitation of the local testing environment.
